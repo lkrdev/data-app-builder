@@ -268,6 +268,10 @@ export interface AntigravityActivityStep {
   content?: string
 }
 
+export const MAX_INLINE_TEXT_ATTACHMENT_BYTES = 2 * 1024 * 1024
+export const MAX_INLINE_MULTIMODAL_ATTACHMENT_BYTES = 20 * 1024 * 1024
+export const MAX_INLINE_SOURCE_BYTES = 4 * 1024 * 1024
+
 export interface StudioAttachedFile {
   id?: string
   name?: string
@@ -276,6 +280,7 @@ export interface StudioAttachedFile {
   data: string // base64 without data: prefix
   dataUrl: string
   textContent?: string
+  rawFile?: Blob
 }
 
 export type PastedImage = StudioAttachedFile
@@ -318,10 +323,11 @@ export function parseAttachmentDataUrl(src: string): { isImage: boolean; name?: 
 export function readAttachedFile(file: File, index = 0): Promise<StudioAttachedFile | null> {
   return new Promise((resolve) => {
     const name = file.name || `attachment_${index + 1}`
+    const size = Number(file.size) || 0
     const mimeType = file.type || (TEXT_ATTACHMENT_EXT_RE.test(name) ? 'text/plain' : 'application/octet-stream')
     const id = `att_${Date.now()}_${index}_${name.replace(/[^a-zA-Z0-9._-]+/g, '_')}`
     const nameParam = !mimeType.startsWith('image/') && name ? `;name=${encodeURIComponent(name)}` : ''
-    if (isTextAttachmentFile(name, mimeType)) {
+    if (isTextAttachmentFile(name, mimeType) && size <= MAX_INLINE_TEXT_ATTACHMENT_BYTES) {
       const textReader = new FileReader()
       textReader.onload = () => {
         const textContent = String(textReader.result ?? '')
@@ -339,6 +345,7 @@ export function readAttachedFile(file: File, index = 0): Promise<StudioAttachedF
           data: base64,
           dataUrl: `data:${mimeType}${nameParam};base64,${base64}`,
           textContent,
+          rawFile: file,
         })
       }
       textReader.onerror = () => resolve(null)
@@ -346,25 +353,40 @@ export function readAttachedFile(file: File, index = 0): Promise<StudioAttachedF
       return
     }
 
-    const reader = new FileReader()
-    reader.onload = () => {
-      const rawUrl = String(reader.result || '')
-      const base64 = rawUrl.includes(',') ? rawUrl.split(',')[1] || '' : rawUrl
-      if (!base64) {
-        resolve(null)
-        return
+    if ((mimeType.startsWith('image/') || mimeType === 'application/pdf') && size <= MAX_INLINE_MULTIMODAL_ATTACHMENT_BYTES) {
+      const reader = new FileReader()
+      reader.onload = () => {
+        const rawUrl = String(reader.result || '')
+        const base64 = rawUrl.includes(',') ? rawUrl.split(',')[1] || '' : rawUrl
+        if (!base64) {
+          resolve(null)
+          return
+        }
+        resolve({
+          id,
+          name,
+          mimeType,
+          size: file.size,
+          data: base64,
+          dataUrl: nameParam ? `data:${mimeType}${nameParam};base64,${base64}` : rawUrl,
+          rawFile: file,
+        })
       }
-      resolve({
-        id,
-        name,
-        mimeType,
-        size: file.size,
-        data: base64,
-        dataUrl: nameParam ? `data:${mimeType}${nameParam};base64,${base64}` : rawUrl,
-      })
+      reader.onerror = () => resolve(null)
+      reader.readAsDataURL(file)
+      return
     }
-    reader.onerror = () => resolve(null)
-    reader.readAsDataURL(file)
+
+    // ponytail: stream binaries (.zip, etc.) and oversized text/PDF payloads via Blob slices instead of FileReader/btoa
+    resolve({
+      id,
+      name,
+      mimeType,
+      size: file.size,
+      data: '',
+      dataUrl: `data:${mimeType}${nameParam};base64,`,
+      rawFile: file,
+    })
   })
 }
 
@@ -389,7 +411,7 @@ export function handleImageClipboardPaste(
   const files = Array.from(e.clipboardData?.items || [])
     .filter((item) => !item.kind || item.kind === 'file')
     .map((item) => item.getAsFile())
-    .filter((f): f is File => Boolean(f && (f.type.startsWith('image/') || isTextAttachmentFile(f.name, f.type) || f.type === 'application/pdf')))
+    .filter((f): f is File => Boolean(f))
   if (files.length === 0) return
   e.preventDefault()
   handleFileInputSelection(files, setPastedImages)

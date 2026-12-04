@@ -5,7 +5,18 @@ import React from 'react'
 
 import { renderToStaticMarkup } from 'react-dom/server'
 
-import { type AntigravityExtensionHostLike, prewarmOrWakeAntigravityEnvironment } from '../../antigravity'
+import {
+  type AntigravityExtensionHostLike,
+  handleImageClipboardPaste,
+  MAX_ENVIRONMENT_UPLOAD_BYTES,
+  MAX_INLINE_TEXT_ATTACHMENT_BYTES,
+  parseAttachmentDataUrl,
+  prewarmOrWakeAntigravityEnvironment,
+  readAttachedFile,
+  runAntigravityTurn,
+  type StudioAttachedFile,
+  uploadEnvironmentFile,
+} from '../../antigravity'
 import {
   DEFAULT_TOAST_DURATION_MS,
   StudioToast,
@@ -403,6 +414,187 @@ export function registerPermissionsPart30Tests(): void {
     } finally {
       if (hadWindow) g.window = prevWindow
       else delete g.window
+    }
+  })
+
+  test('110. Allows unrestricted file & .zip uploads, skips FileReader on large/binary files, streams Scotty chunked uploads, and supports cold/warm/expired-sandbox zip turns', async () => {
+    const repoRoot = path.resolve(__dirname, '../../..')
+    const composerSrc = readFileSync(path.join(repoRoot, 'src/components/StudioComposer.tsx'), 'utf8')
+    expect(composerSrc).not.toMatch(/data-testid="composer-file-input"[\s\S]{0,120}\baccept=/)
+
+    const g = globalThis as Record<string, unknown>
+    const origFileReader = g.FileReader
+    const origFetch = g.fetch
+    let readerCalled = false
+    g.FileReader = class {
+      readAsText() { readerCalled = true }
+      readAsDataURL() { readerCalled = true }
+    }
+    try {
+      const zipFile = Object.assign(new Blob([Uint8Array.from([0x50, 0x4b, 0x03, 0x04])], { type: 'application/zip' }), { name: 'bundle.zip' }) as unknown as File
+      const bigCsv = { name: 'huge.csv', type: 'text/csv', size: MAX_INLINE_TEXT_ATTACHMENT_BYTES + 1 } as unknown as File
+      const readZip = await readAttachedFile(zipFile)
+      const readBigCsv = await readAttachedFile(bigCsv)
+      expect(readerCalled).toBe(false)
+      expect(readZip?.data).toBe('')
+      expect(readZip?.rawFile).toBe(zipFile)
+      expect(parseAttachmentDataUrl(readZip?.dataUrl || '')).toEqual({ isImage: false, name: 'bundle.zip', mimeType: 'application/zip' })
+      expect(readBigCsv?.data).toBe('')
+      expect(readBigCsv?.textContent).toBeUndefined()
+      expect(parseAttachmentDataUrl(readBigCsv?.dataUrl || '')).toEqual({ isImage: false, name: 'huge.csv', mimeType: 'text/csv' })
+
+      let pasted: StudioAttachedFile[] = []
+      let pastePrevented = false
+      handleImageClipboardPaste(
+        {
+          clipboardData: {
+            items: [
+              { kind: 'string', getAsFile: () => null },
+              { kind: 'file', getAsFile: () => zipFile },
+            ],
+          } as unknown as DataTransfer,
+          preventDefault: () => { pastePrevented = true },
+        },
+        (updater) => { pasted = updater(pasted) }
+      )
+      await new Promise((r) => setTimeout(r, 15))
+      expect(pastePrevented).toBe(true)
+      expect(pasted.map((f) => f.name)).toEqual(['bundle.zip'])
+
+      // Scotty multi-chunk upload (25 bytes in 10-byte chunks) + 0-byte upload + >2 GiB rejection
+      const payload = new Uint8Array(25)
+      for (let i = 0; i < 25; i += 1) payload[i] = i + 65
+      const handshakes: Array<{ url: string; method?: string; headers: Record<string, string> }> = []
+      const chunkPosts: Array<{ url: string; cmd: string; offset: string; bytes: Uint8Array }> = []
+      g.fetch = async (url: string, init?: RequestInit) => {
+        const u = String(url)
+        const method = String(init?.method || 'GET').toUpperCase()
+        const hdrs = (init?.headers || {}) as Record<string, string>
+        if (method === 'PUT' && u.includes('/upload/v1beta/environments/')) {
+          handshakes.push({ url: u, method, headers: hdrs })
+          return { ok: true, status: 200, headers: new Headers({ 'x-goog-upload-url': 'https://upload.example/s1' }), text: async () => '' } as unknown as Response
+        }
+        if (method === 'POST' && u === 'https://upload.example/s1') {
+          const buf = new Uint8Array(await (init?.body as Blob).arrayBuffer())
+          chunkPosts.push({ url: u, cmd: hdrs['X-Goog-Upload-Command'], offset: hdrs['X-Goog-Upload-Offset'], bytes: buf })
+          return { ok: true, status: 200, headers: new Headers({ 'x-goog-upload-status': hdrs['X-Goog-Upload-Command'].includes('finalize') ? 'final' : 'active' }), text: async () => '{}' } as unknown as Response
+        }
+        throw new Error(`Unexpected fetch: ${method} ${u}`)
+      }
+      const progressEvents: number[] = []
+      await uploadEnvironmentFile({
+        auth: { mode: 'oauth', oauthToken: 'tok_zip' },
+        environmentId: 'env_zip',
+        path: '/workspace/uploads/archive.zip',
+        file: new Blob([payload], { type: 'application/zip' }),
+        mimeType: 'application/zip',
+        chunkSizeBytes: 10,
+        onProgress: (done) => progressEvents.push(done),
+      })
+      expect(handshakes[0]?.url).toBe('https://generativelanguage.googleapis.com/upload/v1beta/environments/env_zip/files/workspace/uploads/archive.zip?overwrite=true')
+      expect(handshakes[0]?.headers['X-Goog-Upload-Command']).toBe('start')
+      expect(handshakes[0]?.headers['X-Goog-Upload-Header-Content-Length']).toBe('25')
+      expect(chunkPosts.map((c) => [c.offset, c.cmd, c.bytes.length])).toEqual([
+        ['0', 'upload', 10],
+        ['10', 'upload', 10],
+        ['20', 'upload, finalize', 5],
+      ])
+      expect(Array.from(Buffer.concat(chunkPosts.map((c) => Buffer.from(c.bytes))))).toEqual(Array.from(payload))
+      expect(progressEvents).toEqual([10, 20, 25])
+
+      chunkPosts.length = 0
+      await uploadEnvironmentFile({ auth: { mode: 'oauth', oauthToken: 'tok_zip' }, environmentId: 'env_zip', path: 'empty.zip', file: new Blob([]), mimeType: 'application/zip' })
+      expect(chunkPosts.map((c) => [c.offset, c.cmd, c.bytes.length])).toEqual([['0', 'upload, finalize', 0]])
+
+      await expect(
+        uploadEnvironmentFile({
+          auth: { mode: 'oauth', oauthToken: 'tok_zip' },
+          environmentId: 'env_zip',
+          path: 'too_big.zip',
+          file: { size: MAX_ENVIRONMENT_UPLOAD_BYTES + 1, type: 'application/zip', slice: () => new Blob([]) } as unknown as Blob,
+        })
+      ).rejects.toThrow(/exceeds the 2 GiB sandbox upload limit/)
+
+      // runAntigravityTurn upload flows: warm zip, cold large zip, cold small inline binary, expired warm 404 recovery
+      const apiPosts: Array<{ url: string; body: Record<string, unknown> }> = []
+      const uploadedTargets: Array<{ env: string; path: string }> = []
+      let failWarmUpload404 = false
+      g.fetch = async (url: string, init?: RequestInit) => {
+        const u = String(url)
+        const method = String(init?.method || 'GET').toUpperCase()
+        if (method === 'PUT' && u.includes('/upload/v1beta/environments/')) {
+          const m = u.match(/environments\/([^/]+)\/files\/([^?]+)/)
+          if (failWarmUpload404 && m?.[1] === 'env_dead') {
+            failWarmUpload404 = false
+            return { ok: false, status: 404, headers: new Headers(), text: async () => 'Environment not found' } as unknown as Response
+          }
+          if (m) uploadedTargets.push({ env: decodeURIComponent(m[1]), path: decodeURIComponent(m[2]) })
+          return { ok: true, status: 200, headers: new Headers({ 'x-goog-upload-url': 'https://upload.example/turn_up' }), text: async () => '' } as unknown as Response
+        }
+        if (method === 'POST' && u === 'https://upload.example/turn_up') {
+          return { ok: true, status: 200, headers: new Headers({ 'x-goog-upload-status': 'final' }), text: async () => '{}' } as unknown as Response
+        }
+        if (method === 'POST' && u.endsWith('/v1beta/environments')) {
+          apiPosts.push({ url: u, body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown> })
+          return { ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify({ id: `env_created_${apiPosts.length}` }) } as unknown as Response
+        }
+        if (method === 'POST' && u.endsWith('/v1beta/interactions')) {
+          const parsed = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>
+          apiPosts.push({ url: u, body: parsed })
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            text: async () => JSON.stringify({ id: `int_${apiPosts.length}`, environment_id: parsed.environment || 'env_cold_inline', status: 'completed', output_text: 'Inspected upload.' }),
+          } as unknown as Response
+        }
+        throw new Error(`Unexpected turn fetch: ${method} ${u}`)
+      }
+      const mockSdk = { ok: async <T>(p: Promise<T>) => p } as unknown as Parameters<typeof runAntigravityTurn>[0]['sdk']
+      const zipAtt: StudioAttachedFile = { id: 'z1', name: 'export.zip', mimeType: 'application/zip', size: 4, data: '', dataUrl: 'data:application/zip;name=export.zip;base64,', rawFile: zipFile }
+
+      // 1) Warm sandbox + .zip + short "hi" prompt
+      await runAntigravityTurn({ sdk: mockSdk, auth: { mode: 'oauth', oauthToken: 'tok_zip' }, session: { environmentId: 'env_warm', lastInteractionId: 'prev_1' }, selectedExplores: [], schemaMarkdown: '# Schema', userPrompt: 'hi', images: [zipAtt], pollScheduleMs: [0], onStatus: () => {} })
+      expect(uploadedTargets).toEqual([{ env: 'env_warm', path: 'workspace/uploads/export.zip' }])
+      const warmTools = apiPosts[0].body.tools as Array<{ type?: string }>
+      expect(warmTools.some((t) => t.type === 'code_execution')).toBe(true)
+      expect((apiPosts[0].body.input as Array<{ type?: string }>).every((it) => it.type === 'text')).toBe(true)
+
+      // 2) Cold sandbox + large .zip -> POST /environments then Scotty upload then POST /interactions
+      apiPosts.length = 0; uploadedTargets.length = 0
+      await runAntigravityTurn({ sdk: mockSdk, auth: { mode: 'oauth', oauthToken: 'tok_zip' }, session: {}, selectedExplores: [], schemaMarkdown: '# Schema', userPrompt: 'Unzip and analyze', images: [zipAtt], pollScheduleMs: [0], onStatus: () => {} })
+      expect(apiPosts.map((p) => p.url.split('/v1beta/')[1])).toEqual(['environments', 'interactions'])
+      expect(JSON.stringify(apiPosts[0].body)).not.toContain('export.zip')
+      expect(uploadedTargets).toEqual([{ env: 'env_created_1', path: 'workspace/uploads/export.zip' }])
+      expect(apiPosts[1].body.environment).toBe('env_created_1')
+
+      // 3) Cold sandbox + small inline binary -> single POST with encoding: 'base64'
+      apiPosts.length = 0
+      await runAntigravityTurn({
+        sdk: mockSdk,
+        auth: { mode: 'oauth', oauthToken: 'tok_zip' },
+        session: {},
+        selectedExplores: [],
+        schemaMarkdown: '# Schema',
+        userPrompt: 'Read small binary',
+        images: [{ id: 'b1', name: 'brief.pdf', mimeType: 'application/pdf', size: 12, data: 'JVBERi0xLjQK', dataUrl: 'data:application/pdf;name=brief.pdf;base64,JVBERi0xLjQK' }],
+        pollScheduleMs: [0],
+        onStatus: () => {},
+      })
+      expect(apiPosts).toHaveLength(1)
+      const inlinePdf = ((apiPosts[0].body.environment as { sources?: Array<{ target: string; content: string; encoding?: string }> }).sources || []).find((s) => s.target === '/workspace/uploads/brief.pdf')
+      expect(inlinePdf).toEqual({ type: 'inline', target: '/workspace/uploads/brief.pdf', content: 'JVBERi0xLjQK', encoding: 'base64' })
+
+      // 4) Expired warm sandbox (404 on Scotty upload) -> fresh env + Scotty upload + fresh interaction without stale previous_interaction_id
+      apiPosts.length = 0; uploadedTargets.length = 0; failWarmUpload404 = true
+      await runAntigravityTurn({ sdk: mockSdk, auth: { mode: 'oauth', oauthToken: 'tok_zip' }, session: { environmentId: 'env_dead', lastInteractionId: 'dead_prev' }, selectedExplores: [], schemaMarkdown: '# Schema', userPrompt: 'Analyze zip', images: [zipAtt], pollScheduleMs: [0], onStatus: () => {} })
+      expect(apiPosts.map((p) => p.url.split('/v1beta/')[1])).toEqual(['environments', 'interactions'])
+      expect(uploadedTargets).toEqual([{ env: 'env_created_1', path: 'workspace/uploads/export.zip' }])
+      expect(apiPosts[1].body.environment).toBe('env_created_1')
+      expect(apiPosts[1].body.previous_interaction_id).toBeUndefined()
+    } finally {
+      g.FileReader = origFileReader
+      g.fetch = origFetch
     }
   })
 }

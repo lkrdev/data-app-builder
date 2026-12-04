@@ -10,10 +10,12 @@ import {
   CURRENT_MANAGED_SOURCES_HASH,
   hydrateDataAppBundleRef,
   persistUserEnvIfChanged,
+  prepareTurnUploads,
   prewarmOrWakeAntigravityEnvironment,
   sanitizeDataAppAssistantText,
   stripControlTags,
   toSafeConversationId,
+  uploadPreparedAttachmentsToEnvironment,
   withCoalescedEnvProvision,
 } from './antigravityEnv'
 import { executeAntigravityPollingLoop } from './antigravityLoop'
@@ -149,7 +151,7 @@ export interface RunAntigravityTurnOptions {
   existingPublishedApp?: { dashboardId: string; title?: string } | null
   existingNativeContent?: NativeContentState | NativeContentBundle | null
   customSystemGuide?: string
-  extraSources?: Array<{ type: 'inline'; content: string; target: string }>
+  extraSources?: Array<{ type: 'inline'; content: string; target: string; encoding?: 'base64' }>
   priorMessages?: Array<{ role: string; text: string }>
   requirePermission?: boolean
   approvedOperations?: Set<string>
@@ -240,7 +242,7 @@ export async function runAntigravityTurn(params: RunAntigravityTurnOptions): Pro
   const primaryModel = firstParsed?.modelName || ''
   const primaryExplore = firstParsed?.exploreName || ''
 
-  const isNoOpTurn = isConversationalNoOpPrompt(rawUserPrompt || userPrompt)
+  const isNoOpTurn = !(images && images.length > 0) && isConversationalNoOpPrompt(rawUserPrompt || userPrompt)
   const promptSlashIds = extractSlashSkillIds(rawUserPrompt !== undefined ? rawUserPrompt : userPrompt)
   const activeSlashIds = Array.from(new Set([...(activatedLookmlSkills || []), ...promptSlashIds]))
   const canUseLookmlBridge = canDevelop === false
@@ -310,8 +312,9 @@ return {"model": m, "explore": e, "dimensions": dims, "measures": meas, "sample"
   const isLookmlSchemaDiscovery =
     !isNoOpTurn && !isLookmlOnboardingIntake && canUseLookmlBridge && isConnectionSchemaDiscoveryPrompt(userPrompt)
   const isAuditOnlyTurn = !isNoOpTurn && promptSlashIds.length === 1 && promptSlashIds[0] === 'looker-audit'
-  const isToollessTurn = isLookmlOnboardingIntake || (isNoOpTurn && isFreshConversation)
-  const requiresBashSandbox = !isToollessTurn && !isNoOpTurn && !isLookmlSchemaDiscovery && !isAuditOnlyTurn
+  const hasSandboxUploadFiles = (images || []).some((f) => f.textContent === undefined && !(Boolean(f.data) && (f.mimeType.startsWith('image/') || f.mimeType === 'application/pdf')))
+  const isToollessTurn = !hasSandboxUploadFiles && (isLookmlOnboardingIntake || (isNoOpTurn && isFreshConversation))
+  const requiresBashSandbox = hasSandboxUploadFiles || (!isToollessTurn && !isNoOpTurn && !isLookmlSchemaDiscovery && !isAuditOnlyTurn)
 
   let resolvedAvailableConnections = providedConnections
   if ((isLookmlOnboardingIntake || (canUseLookmlBridge && !lookmlProjectId?.trim() && activeSlashIds.includes('looker-project-onboarding'))) && resolvedAvailableConnections === undefined && sdk) {
@@ -377,25 +380,7 @@ return {"model": m, "explore": e, "dimensions": dims, "measures": meas, "sample"
       ? BUILTIN_SKILLS_FILES['looker-audit']
       : unifiedStudioGuide)
 
-  const uploadSources: Array<{ type: 'inline'; content: string; target: string }> = []
-  const uploadedFileNotices: string[] = []
-  const uploadedFilesMap: Record<string, string> = {}
-  for (let i = 0; i < (images || []).length; i += 1) {
-    const file = images![i]
-    const fallbackExt = file.mimeType.startsWith('image/') ? `.${file.mimeType.split('/')[1] || 'png'}` : file.mimeType === 'application/pdf' ? '.pdf' : '.txt'
-    const safeName = (file.name || `attachment_${i + 1}${fallbackExt}`).replace(/[^a-zA-Z0-9._-]+/g, '_')
-    const targetPath = `/workspace/uploads/${safeName}`
-    uploadSources.push({ type: 'inline', target: targetPath, content: file.textContent !== undefined ? file.textContent : file.dataUrl || file.data })
-    if (file.textContent !== undefined) {
-      uploadedFilesMap[safeName] = file.textContent
-      uploadedFilesMap[targetPath] = file.textContent
-      uploadedFileNotices.push(
-        `- \`${targetPath}\` (${file.mimeType}${file.size ? `, ${file.size} bytes` : ''}; also pre-loaded in \`run_looker_codemode\` as \`uploaded_files[${JSON.stringify(safeName)}]\` and \`uploaded_files[${JSON.stringify(targetPath)}]\`):\n\`\`\`\n${file.textContent.slice(0, 64000)}\n\`\`\``
-      )
-    } else {
-      uploadedFileNotices.push(`- \`${targetPath}\` (${file.mimeType}${file.size ? `, ${file.size} bytes` : ''})`)
-    }
-  }
+  const { preparedUploads, inlineUploadSources, uploadedFileNotices, uploadedFilesMap, needsScottyUpload } = prepareTurnUploads(images)
 
   const keepLookmlBridgeTool =
     !isFreshConversation &&
@@ -485,7 +470,7 @@ return {"model": m, "explore": e, "dimensions": dims, "measures": meas, "sample"
           : `${thinkingDirective}${warmTurnDirective}User request:\n${wrappedUserRequest}${uploadsSection}`,
       },
       ...(images || [])
-        .filter((img) => img.mimeType.startsWith('image/') || img.mimeType === 'application/pdf')
+        .filter((img) => Boolean(img.data) && (img.mimeType.startsWith('image/') || img.mimeType === 'application/pdf'))
         .map((img) => ({ type: img.mimeType === 'application/pdf' ? 'document' : 'image', mime_type: img.mimeType, data: img.data })),
     ]
   }
@@ -504,7 +489,7 @@ return {"model": m, "explore": e, "dimensions": dims, "measures": meas, "sample"
       type: 'remote',
       sources: buildWorkspaceSources({
         schemaMarkdown, appFilePath, existingAppCode,
-        cachedExploreSchemas: getSharedEnvExploreSchemas(activeEnvId), extraSources: [...(extraSources || []), ...uploadSources],
+        cachedExploreSchemas: getSharedEnvExploreSchemas(activeEnvId), extraSources: [...(extraSources || []), ...inlineUploadSources],
       }),
     },
   })
@@ -515,6 +500,18 @@ return {"model": m, "explore": e, "dimensions": dims, "measures": meas, "sample"
       const created = await callInteractionsApi(extensionSDK, auth, 'interactions', 'POST', buildFreshPayload(chainPreviousTurn))
       provisionedFreshManagedEnv = true
       return { envId: normalizeEnvironmentId(created?.environment_id) || '', value: created }
+    })
+  const provisionBaseEnvironmentForUploads = (): Promise<string> =>
+    withCoalescedEnvProvision(userProvisionKey, async () => {
+      onStatus('Provisioning sandbox for uploaded files...')
+      const created = await callInteractionsApi(extensionSDK, auth, 'environments', 'POST', {
+        sources: buildWorkspaceSources({ schemaMarkdown, appFilePath, existingAppCode, cachedExploreSchemas: getSharedEnvExploreSchemas(activeEnvId), extraSources }),
+      })
+      const newEnvId = normalizeEnvironmentId(created?.environment_id || created?.id)
+      if (!newEnvId) throw new Error('Sandbox environment creation did not return an environment ID.')
+      provisionedFreshManagedEnv = true
+      await uploadPreparedAttachmentsToEnvironment({ extensionSDK, auth, environmentId: newEnvId, uploads: preparedUploads, signal, onStatus })
+      return { envId: newEnvId, value: newEnvId }
     })
 
   const cleanResumeId = String(resumeInteractionId || '').trim()
@@ -535,41 +532,51 @@ return {"model": m, "explore": e, "dimensions": dims, "measures": meas, "sample"
   if (signal?.aborted) await throwIfAborted()
 
   let initialInteraction: AntigravityInteractionPayload
+  let recoveredFromExpiredEnv = false
+  const clearExpiredEnv = (prune: boolean, msg: string) => {
+    const deadEnvId = activeEnvId
+    activeEnvId = undefined
+    if (prune && deadEnvId && sdk && userId) void pruneDeadEnvironmentConversations({ sdk, extensionSDK, userId, deadEnvironmentId: deadEnvId, excludeConversationId: rawConversationId || session.conversationId }).catch(() => {})
+    onStatus(msg)
+  }
   if (cleanResumeId) {
     initialInteraction = await callInteractionsApi(extensionSDK, auth, `interactions/${encodeURIComponent(cleanResumeId)}`, 'GET')
     const stepStr = JSON.stringify(initialInteraction.steps || [])
     if (stepStr.includes('run_looker_codemode') && !activeTools.some((t) => (t as { name?: string }).name === 'run_looker_codemode')) activeTools.push(LkrCodeMode.RUN_LOOKER_CODEMODE_TOOL)
     if (stepStr.includes('lkr_cli_extension_bridge') && !activeTools.some((t) => (t as { name?: string }).name === 'lkr_cli_extension_bridge')) activeTools.push(LKR_CLI_BRIDGE_TOOL)
     if ((stepStr.includes('"code_execution"') || stepStr.includes('bundle_app.py')) && !activeTools.some((t) => (t as { type?: string }).type === 'code_execution')) activeTools.unshift({ type: 'code_execution' })
-  } else if (!requiresBashSandbox || activeEnvId) {
-    try {
-      initialInteraction = await callInteractionsApi(extensionSDK, auth, 'interactions', 'POST', {
-        ...baseAgentBody,
-        input: buildInputItems(isFreshConversation),
-        ...(activeEnvId ? { environment: activeEnvId } : {}),
-        ...(isFreshConversation ? {} : { previous_interaction_id: session.lastInteractionId }),
-      })
-    } catch (err) {
-      if ((!requiresBashSandbox ? !activeEnvId : !isEnvironmentNotFoundError(err)) && isFreshConversation) throw err
-      initialApiRetries += 1
-      if (isEnvironmentNotFoundError(err) || requiresBashSandbox) {
-        const deadEnvId = activeEnvId
-        activeEnvId = undefined
-        if (isEnvironmentNotFoundError(err) && deadEnvId && sdk && userId) {
-          void pruneDeadEnvironmentConversations({ sdk, extensionSDK, userId, deadEnvironmentId: deadEnvId, excludeConversationId: rawConversationId || session.conversationId }).catch(() => {})
-        }
-        onStatus('Resumed sandbox expired; provisioning fresh sandbox with app state...')
-        initialInteraction = await provisionFreshEnvironmentInteraction()
-      } else {
-        initialInteraction = await callInteractionsApi(extensionSDK, auth, 'interactions', 'POST', {
-          ...baseAgentBody,
-          input: buildInputItems(true),
-          ...(activeEnvId ? { environment: activeEnvId } : {}),
-        })
+  } else {
+    if (activeEnvId && preparedUploads.length > 0) {
+      try {
+        await uploadPreparedAttachmentsToEnvironment({ extensionSDK, auth, environmentId: activeEnvId, uploads: preparedUploads, signal, onStatus })
+      } catch (err) {
+        if (!isEnvironmentNotFoundError(err)) throw err
+        recoveredFromExpiredEnv = true
+        clearExpiredEnv(true, 'Resumed sandbox expired; provisioning fresh sandbox with uploaded files...')
       }
     }
-  } else {
-    initialInteraction = await provisionFreshEnvironmentInteraction(!isFreshConversation && !initialEnvId)
+    if (!activeEnvId && preparedUploads.length > 0 && needsScottyUpload) activeEnvId = await provisionBaseEnvironmentForUploads()
+    const sendAsFresh = isFreshConversation || recoveredFromExpiredEnv
+    if (!requiresBashSandbox || activeEnvId) {
+      try {
+        initialInteraction = await callInteractionsApi(extensionSDK, auth, 'interactions', 'POST', {
+          ...baseAgentBody, input: buildInputItems(sendAsFresh), ...(activeEnvId ? { environment: activeEnvId } : {}), ...(sendAsFresh ? {} : { previous_interaction_id: session.lastInteractionId }),
+        })
+      } catch (err) {
+        if ((!requiresBashSandbox ? !activeEnvId : !isEnvironmentNotFoundError(err)) && sendAsFresh) throw err
+        initialApiRetries += 1
+        if (isEnvironmentNotFoundError(err) || requiresBashSandbox) {
+          clearExpiredEnv(isEnvironmentNotFoundError(err), 'Resumed sandbox expired; provisioning fresh sandbox with app state...')
+          initialInteraction = preparedUploads.length > 0 && needsScottyUpload
+            ? await callInteractionsApi(extensionSDK, auth, 'interactions', 'POST', { ...baseAgentBody, input: buildInputItems(true), environment: (activeEnvId = await provisionBaseEnvironmentForUploads()) })
+            : await provisionFreshEnvironmentInteraction()
+        } else {
+          initialInteraction = await callInteractionsApi(extensionSDK, auth, 'interactions', 'POST', { ...baseAgentBody, input: buildInputItems(true), ...(activeEnvId ? { environment: activeEnvId } : {}) })
+        }
+      }
+    } else {
+      initialInteraction = await provisionFreshEnvironmentInteraction(!sendAsFresh && !initialEnvId)
+    }
   }
   if (initialInteraction.id) onInteractionCreated?.(initialInteraction.id)
   await throwIfAborted(initialInteraction.id)

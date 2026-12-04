@@ -85,8 +85,8 @@ export function buildWorkspaceSources(params: {
   appFilePath?: string
   existingAppCode?: string
   cachedExploreSchemas?: Record<string, unknown>
-  extraSources?: Array<{ type: 'inline'; content: string; target: string }>
-}): Array<{ type: 'inline'; content: string; target: string }> {
+  extraSources?: Array<{ type: 'inline'; content: string; target: string; encoding?: 'base64' }>
+}): Array<{ type: 'inline'; content: string; target: string; encoding?: 'base64' }> {
   const {
     schemaMarkdown,
     appFilePath = '/workspace/apps/current/app.js',
@@ -124,7 +124,7 @@ export function prewarmOrWakeAntigravityEnvironment(params: {
   selectedExplores?: string[]
   schemaMarkdown?: string
   existingAppCode?: string
-  extraSources?: Array<{ type: 'inline'; content: string; target: string }>
+  extraSources?: Array<{ type: 'inline'; content: string; target: string; encoding?: 'base64' }>
   forceFresh?: boolean
   rethrowOnError?: boolean
   onEnvironmentUpdated?: (environmentId: string, sourcesHash?: string) => void | Promise<void>

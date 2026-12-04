@@ -314,7 +314,7 @@ function transientRetryDelayMs(status: number, method: string, attempt: number):
   return 0
 }
 
-const resolveAuthOAuthToken = (auth: AntigravityAuth): string => (auth.getOAuthToken?.() || auth.oauthToken || '').trim()
+export const resolveAuthOAuthToken = (auth: AntigravityAuth): string => (auth.getOAuthToken?.() || auth.oauthToken || '').trim()
 const isDocHidden = (): boolean => typeof document !== 'undefined' && document.visibilityState === 'hidden'
 
 function waitUntilDocVisible(): Promise<void> {
@@ -332,7 +332,7 @@ function waitUntilDocVisible(): Promise<void> {
   })
 }
 
-function recoverOAuthTokenOn401(extensionSDK: AntigravityExtensionHostLike, auth: AntigravityAuth, usedToken: string): Promise<string> {
+export function recoverOAuthTokenOn401(extensionSDK: AntigravityExtensionHostLike, auth: AntigravityAuth, usedToken: string): Promise<string> {
   if (auth.mode !== 'oauth') return Promise.resolve('')
   const tryStored = () =>
     loadStoredOAuthSession(extensionSDK, auth.clientId || '').then((s) =>
@@ -415,6 +415,7 @@ export function callInteractionsApi(
         __SKILL_SYNC_CALLS__?: Array<{ path: string; method: string; body?: Record<string, unknown> }>
       }
       ;(mockWin.__INTERACTION_CALLS__ ||= []).push({ path, method })
+      if (path === 'environments' && method === 'POST') return Promise.resolve({ id: 'env_studio_mock', environment_id: 'env_studio_mock' })
       if (/:cancel$/i.test(path)) return Promise.resolve({ id: path.replace(/^interactions\//i, '').replace(/:cancel$/i, ''), status: 'cancelled' })
       const inputArr = Array.isArray(body?.input) ? (body?.input as Array<{ text?: string }>) : []
       const promptText = String(inputArr[0]?.text || '')
