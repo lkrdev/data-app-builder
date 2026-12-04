@@ -1,6 +1,13 @@
 import type { Looker40SDK } from '@looker/sdk'
 
-import { callInteractionsApi, fetchEnvironmentFile } from './antigravityAuth'
+import {
+  callInteractionsApi,
+  fetchEnvironmentFile,
+  getGeminiSecretKeyTag,
+  normalizeSandboxFilePath,
+  recoverOAuthTokenOn401,
+  resolveAuthOAuthToken,
+} from './antigravityAuth'
 import {
   AGENTS_MD,
   BUNDLE_APP_PY,
@@ -21,8 +28,11 @@ import {
   collectInteractionTextCandidates,
   DEFAULT_ANTIGRAVITY_MODEL,
   isEnvironmentNotFoundError,
+  MAX_INLINE_SOURCE_BYTES,
   normalizeEnvironmentId,
+  type PastedImage,
   resolveAdaptivePollScheduleMs,
+  type StudioAttachedFile,
 } from './antigravityTypes'
 import { BOOTSTRAP_LOOKML_PY } from './lkrCliBridge'
 import { canonicalJson, LKR_CLI_SITECUSTOMIZE_PY, sha256Hex } from './lkrCliSitecustomize'
@@ -194,8 +204,8 @@ function isManifestFileMissingError(err: unknown): boolean {
   return status === 404 || /\b404\b|not[\s_-]*found/i.test(msg)
 }
 
-function throwIfSyncAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw Object.assign(new Error('Managed skill sync aborted'), { name: 'AbortError' })
+function throwIfSyncAborted(signal?: AbortSignal, message = 'Managed skill sync aborted'): void {
+  if (signal?.aborted) throw Object.assign(new Error(message), { name: 'AbortError' })
 }
 
 async function pollInteractionUntilTerminal(
@@ -390,5 +400,175 @@ export async function syncManagedSkillsIntoEnvironment(params: {
     updatedCount: changedFiles.length,
     deletedCount: deletedPaths.length,
     sourcesHash: CURRENT_MANAGED_SOURCES_HASH,
+  }
+}
+
+export const MAX_ENVIRONMENT_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024
+export const MAX_ENVIRONMENT_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
+export interface PreparedSandboxUpload { file: PastedImage; safeName: string; targetPath: string }
+
+export function attachedFileToBlob(file: StudioAttachedFile): Blob {
+  if (file.rawFile && typeof file.rawFile.slice === 'function') return file.rawFile
+  if (file.textContent !== undefined) return new Blob([file.textContent], { type: file.mimeType || 'text/plain' })
+  if (file.data) return new Blob([Uint8Array.from(atob(file.data), (c) => c.charCodeAt(0))], { type: file.mimeType || 'application/octet-stream' })
+  return new Blob([], { type: file.mimeType || 'application/octet-stream' })
+}
+
+function readHeaderCI(headers: unknown, name: string): string {
+  if (!headers || typeof headers !== 'object') return ''
+  const h = headers as { get?: (k: string) => string | null }
+  if (typeof h.get === 'function') return String(h.get(name) || '').trim()
+  const hit = Object.entries(headers as Record<string, unknown>).find(([k]) => k.toLowerCase() === name.toLowerCase())
+  return hit?.[1] != null ? String(hit[1]).trim() : ''
+}
+
+function sleepUploadMs(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => { clearTimeout(timer); reject(Object.assign(new Error('File upload cancelled'), { name: 'AbortError' })) }
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve() }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+export async function uploadEnvironmentFile(params: {
+  extensionSDK?: AntigravityExtensionHostLike; auth: AntigravityAuth; environmentId: string; path: string
+  file: Blob; mimeType?: string; signal?: AbortSignal; chunkSizeBytes?: number
+  onProgress?: (uploadedBytes: number, totalBytes: number) => void
+}): Promise<{ path: string; sizeBytes: number }> {
+  const { extensionSDK, auth, file, signal, onProgress } = params
+  throwIfSyncAborted(signal, 'File upload cancelled')
+  const envId = normalizeEnvironmentId(params.environmentId) || String(params.environmentId || '').trim()
+  if (!envId) throw new Error('Sandbox environmentId is required.')
+  const normalizedPath = normalizeSandboxFilePath(params.path)
+  if (!normalizedPath) throw new Error('Sandbox file path is required.')
+  const totalBytes = Number(file.size) || 0
+  if (totalBytes > MAX_ENVIRONMENT_UPLOAD_BYTES) throw new Error(`File "${normalizedPath}" (${totalBytes} bytes) exceeds the 2 GiB sandbox upload limit.`)
+  const contentType = String(params.mimeType || file.type || 'application/octet-stream').trim() || 'application/octet-stream'
+  const mockWin = typeof window !== 'undefined' ? (window as unknown as { __MOCK_LOOKER_EXTENSION__?: Record<string, unknown>; __ENVIRONMENT_UPLOAD_CALLS__?: Array<{ environmentId: string; path: string; normalizedPath: string; size: number; mimeType: string }> }) : undefined
+  if (mockWin?.__MOCK_LOOKER_EXTENSION__) {
+    ;(mockWin.__ENVIRONMENT_UPLOAD_CALLS__ ||= []).push({ environmentId: envId, path: params.path, normalizedPath, size: totalBytes, mimeType: contentType })
+    onProgress?.(totalBytes, totalBytes)
+    return { path: `/${normalizedPath}`, sizeBytes: totalBytes }
+  }
+  const encodedPath = normalizedPath.split('/').filter(Boolean).map((seg) => encodeURIComponent(seg)).join('/')
+  const startUrl = `https://generativelanguage.googleapis.com/upload/v1beta/environments/${encodeURIComponent(envId)}/files/${encodedPath}?overwrite=true`
+  const startBaseHeaders: Record<string, string> = {
+    'X-Goog-Upload-Protocol': 'resumable', 'X-Goog-Upload-Command': 'start',
+    'X-Goog-Upload-Header-Content-Length': String(totalBytes), 'X-Goog-Upload-Header-Content-Type': contentType,
+  }
+  const sendAuthed = async (url: string, init: RequestInit): Promise<Response> => {
+    let refreshed = false, usedTok = ''
+    for (;;) {
+      throwIfSyncAborted(signal, 'File upload cancelled')
+      const hdrs: Record<string, string> = { ...(init.headers as Record<string, string>) }
+      if (auth.mode === 'oauth') {
+        usedTok = refreshed ? await recoverOAuthTokenOn401(extensionSDK, auth, usedTok) : resolveAuthOAuthToken(auth)
+        if (!usedTok) throw new Error('Please sign in with Google OAuth first.')
+        hdrs['Authorization'] = `Bearer ${usedTok}`
+        if (auth.projectId?.trim()) hdrs['x-goog-user-project'] = auth.projectId.trim()
+      } else if (auth.apiKey?.trim()) {
+        hdrs['x-goog-api-key'] = auth.apiKey.trim()
+      }
+      const resp = await fetch(url, { ...init, headers: hdrs, signal })
+      if (resp.status !== 401 || auth.mode !== 'oauth' || refreshed) return resp
+      refreshed = true
+    }
+  }
+  let uploadUrl = '', granularity = 0
+  if (auth.mode === 'apikey' && extensionSDK?.serverProxy) {
+    const proxyResp = await extensionSDK.serverProxy(startUrl, { method: 'PUT', headers: { ...startBaseHeaders, 'x-goog-api-key': auth.apiKey?.trim() || getGeminiSecretKeyTag(extensionSDK) } })
+    if (!proxyResp?.ok || (proxyResp?.status && proxyResp.status >= 400)) {
+      throw new Error(`Antigravity file upload error (${proxyResp?.status || 500}): ${(typeof proxyResp?.body === 'string' ? proxyResp.body : JSON.stringify(proxyResp?.body || {})) || `HTTP ${proxyResp?.status}`}`)
+    }
+    uploadUrl = readHeaderCI(proxyResp.headers, 'x-goog-upload-url') || readHeaderCI(proxyResp.headers, 'location')
+    granularity = Number(readHeaderCI(proxyResp.headers, 'x-goog-upload-chunk-granularity')) || 0
+  } else {
+    if (auth.mode === 'apikey' && !auth.apiKey?.trim()) throw new Error('Gemini API Key is not configured.')
+    const resp = await sendAuthed(startUrl, { method: 'PUT', headers: startBaseHeaders })
+    if (!resp.ok) throw new Error(`Antigravity file upload error (${resp.status}): ${(await resp.text().catch(() => '')) || `HTTP ${resp.status}`}`)
+    uploadUrl = readHeaderCI(resp.headers, 'x-goog-upload-url') || readHeaderCI(resp.headers, 'location')
+    granularity = Number(readHeaderCI(resp.headers, 'x-goog-upload-chunk-granularity')) || 0
+  }
+  if (!uploadUrl) throw new Error('Failed to obtain resumable upload URL from Gemini Environments upload handshake.')
+  let chunkSize = Math.max(1, Math.floor(params.chunkSizeBytes || MAX_ENVIRONMENT_UPLOAD_CHUNK_BYTES))
+  if (granularity > 0 && chunkSize > granularity) chunkSize = Math.floor(chunkSize / granularity) * granularity || chunkSize
+  // ponytail: sequential 8 MiB chunked Blob upload (avoid RAM bloat); add parallel/cross-reload resume only if needed.
+  let offset = 0
+  while (offset < totalBytes || (totalBytes === 0 && offset === 0)) {
+    throwIfSyncAborted(signal, 'File upload cancelled')
+    const end = Math.min(offset + chunkSize, totalBytes), isFinal = end >= totalBytes, cmd = isFinal ? 'upload, finalize' : 'upload'
+    let chunkResp: Response | null = null, lastStatus = 0, lastText = ''
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      chunkResp = await sendAuthed(uploadUrl, {
+        method: 'POST',
+        headers: { 'X-Goog-Upload-Command': cmd, 'X-Goog-Upload-Offset': String(offset) },
+        body: file.slice(offset, end),
+      })
+      if (chunkResp.ok) break
+      lastStatus = chunkResp.status
+      lastText = await chunkResp.text().catch(() => '')
+      if ((lastStatus === 429 || lastStatus >= 500) && attempt < 2) await sleepUploadMs(500 * Math.pow(2, attempt), signal)
+      else break
+    }
+    if (!chunkResp || !chunkResp.ok) {
+      const hint = auth.mode === 'apikey' && extensionSDK?.serverProxy && (lastStatus === 401 || lastStatus === 403) ? ' — sign in with Google OAuth to upload large files directly to the sandbox' : ''
+      throw new Error(`Antigravity file upload error (${lastStatus || 500}): ${lastText || `HTTP ${lastStatus}`}${hint}`)
+    }
+    if (readHeaderCI(chunkResp.headers, 'x-goog-upload-status').toLowerCase() === 'cancelled') throw new Error(`Antigravity file upload cancelled for "${normalizedPath}".`)
+    onProgress?.(end, totalBytes)
+    offset = end
+    if (isFinal) break
+  }
+  return { path: `/${normalizedPath}`, sizeBytes: totalBytes }
+}
+
+export function prepareTurnUploads(images?: ReadonlyArray<PastedImage>): {
+  preparedUploads: PreparedSandboxUpload[]; inlineUploadSources: Array<{ type: 'inline'; content: string; target: string; encoding?: 'base64' }>
+  uploadedFileNotices: string[]; uploadedFilesMap: Record<string, string>; needsScottyUpload: boolean
+} {
+  const preparedUploads: PreparedSandboxUpload[] = [], inlineUploadSources: Array<{ type: 'inline'; content: string; target: string; encoding?: 'base64' }> = []
+  const uploadedFileNotices: string[] = [], uploadedFilesMap: Record<string, string> = {}
+  let inlineUploadBytes = 0, needsScottyUpload = false
+  for (let i = 0; i < (images || []).length; i += 1) {
+    const file = images![i]
+    const fallbackExt = file.mimeType.startsWith('image/') ? `.${file.mimeType.split('/')[1] || 'png'}` : file.mimeType === 'application/pdf' ? '.pdf' : file.mimeType === 'application/zip' ? '.zip' : file.textContent !== undefined ? '.txt' : '.bin'
+    const safeName = (file.name || `attachment_${i + 1}${fallbackExt}`).replace(/[^a-zA-Z0-9._-]+/g, '_')
+    const targetPath = `/workspace/uploads/${safeName}`
+    preparedUploads.push({ file, safeName, targetPath })
+    if (file.textContent !== undefined) {
+      inlineUploadBytes += Number(file.size) || file.textContent.length
+      inlineUploadSources.push({ type: 'inline', target: targetPath, content: file.textContent })
+      uploadedFilesMap[safeName] = file.textContent
+      uploadedFilesMap[targetPath] = file.textContent
+      uploadedFileNotices.push(`- \`${targetPath}\` (${file.mimeType}${file.size ? `, ${file.size} bytes` : ''}; also pre-loaded in \`run_looker_codemode\` as \`uploaded_files[${JSON.stringify(safeName)}]\` and \`uploaded_files[${JSON.stringify(targetPath)}]\`):\n\`\`\`\n${file.textContent.slice(0, 64000)}\n\`\`\``)
+    } else {
+      const approxBytes = Number(file.size) || Math.ceil((file.data?.length || 0) * 0.75)
+      if (file.data && approxBytes <= MAX_INLINE_SOURCE_BYTES) {
+        inlineUploadBytes += approxBytes
+        inlineUploadSources.push({ type: 'inline', target: targetPath, content: file.data, encoding: 'base64' })
+      } else {
+        needsScottyUpload = true
+      }
+      uploadedFileNotices.push(`- \`${targetPath}\` (${file.mimeType}${file.size ? `, ${file.size} bytes` : ''})`)
+    }
+  }
+  if (inlineUploadBytes > MAX_INLINE_SOURCE_BYTES) needsScottyUpload = true
+  return { preparedUploads, inlineUploadSources, uploadedFileNotices, uploadedFilesMap, needsScottyUpload }
+}
+
+export async function uploadPreparedAttachmentsToEnvironment(params: {
+  extensionSDK?: AntigravityExtensionHostLike; auth: AntigravityAuth; environmentId: string
+  uploads: ReadonlyArray<PreparedSandboxUpload>; signal?: AbortSignal; onStatus?: (statusText: string) => void
+}): Promise<void> {
+  const { extensionSDK, auth, environmentId, uploads, signal, onStatus } = params
+  for (const item of uploads) {
+    const label = item.file.name || item.safeName
+    onStatus?.(`Uploading ${label}...`)
+    await uploadEnvironmentFile({
+      extensionSDK, auth, environmentId, path: item.targetPath, file: attachedFileToBlob(item.file), mimeType: item.file.mimeType, signal,
+      onProgress: (done, full) => {
+        if (full > MAX_ENVIRONMENT_UPLOAD_CHUNK_BYTES && onStatus) onStatus(`Uploading ${label} (${(done / (1024 * 1024)).toFixed(1)} / ${(full / (1024 * 1024)).toFixed(1)} MB)...`)
+      },
+    })
   }
 }

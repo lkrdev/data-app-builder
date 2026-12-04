@@ -55,7 +55,7 @@ const dict = []
 let stream = docs.map((d) => d.replace(/~/g, '~~')).join('\x01')
 const rankCandidates = (counts, minSave, limit) =>
   [...counts.entries()]
-    .map(([k, n]) => [k, n * (k.length - 3) - 7])
+    .map(([k, n]) => [k, (n - 1) * k.length - 3 * n - 3])
     .filter(([, save]) => save > minSave)
     .sort((a, b) => b[1] - a[1] || cmpAsc(a[0], b[0]))
     .slice(0, limit)

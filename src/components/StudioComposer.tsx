@@ -593,7 +593,6 @@ export const StudioComposer: React.FC<{ ctl: StudioController; disabled?: boolea
 
       <input
         ref={fileInputRef} type="file" multiple data-testid="composer-file-input"
-        accept="image/*,application/pdf,.csv,.tsv,.json,.sql,.lkml,.lookml,.md,.py,.js,.ts,.tsx,.txt"
         style={{ display: 'none' }}
         onChange={(e) => { handleFileInputSelection(e.target.files, setPastedImages); e.target.value = '' }}
       />
