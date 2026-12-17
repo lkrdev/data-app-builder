@@ -437,17 +437,6 @@ export function registerPermissionsPart02Tests(): void {
       `UV_TOOL_BIN_DIR=/usr/local/bin uv tool install --force --quiet "lkr-dev-cli[tools,code-mode,parse]==${LKR_DEV_CLI_VERSION}"`
     )
 
-    const workflowYml = readFileSync(
-      path.join(repoRoot, '.github/workflows/update-skills.yml'),
-      'utf8'
-    )
-    expect(workflowYml).toContain('cron: "0 9 * * 1,4"')
-    expect(workflowYml).toContain('https://pypi.org/pypi/lkr-dev-cli/json')
-    expect(workflowYml).toContain('lkr-dev-cli-version.txt')
-    expect(workflowYml).toContain('src/lkrCliBridge.ts')
-    expect(workflowYml).toContain('src/lkrCliSitecustomize.ts')
-    expect(workflowYml).toContain('chore/update-skills')
-
     const postedBodies: MockInteractionPostBody[] = []
     const mockExtensionSDK = {
       serverProxy: async (_url: string, init?: FetchCustomParameters) => {

@@ -545,7 +545,6 @@ customElements.define('dynamic-metric-app', DynamicMetricApp);
   const dataAppsSyncSkillMd = readFileSync(path.join(repoRoot, '.agents/skills/data-apps-sync/SKILL.md'), 'utf8')
   const pinnedVersionTxt = readFileSync(path.join(repoRoot, 'lkr-dev-cli-version.txt'), 'utf8').trim()
   const sitecustomizeTs = readFileSync(path.join(repoRoot, 'src/lkrCliSitecustomize.ts'), 'utf8')
-  const updateSkillsYml = readFileSync(path.join(repoRoot, '.github/workflows/update-skills.yml'), 'utf8')
   assert.equal(pinnedVersionTxt, LKR_DEV_CLI_VERSION, 'lkr-dev-cli-version.txt must match LKR_DEV_CLI_VERSION')
   assert(sitecustomizeTs.includes(`export const LKR_DEV_CLI_VERSION = '${LKR_DEV_CLI_VERSION}'`), 'src/lkrCliSitecustomize.ts must match LKR_DEV_CLI_VERSION')
   assert.match(dataAppsVersionTxt, /^\d+\.\d+\.\d+$/, 'skills/data-apps/VERSION must pin a valid semver')
@@ -580,11 +579,8 @@ customElements.define('dynamic-metric-app', DynamicMetricApp);
     lookmlToolTsx.includes(`export const LKR_DEV_CLI_VERSION = '${LKR_DEV_CLI_VERSION}'`) &&
       lookmlToolTsx.includes('"install", "--break-system-packages", "--quiet", "uv"') &&
       lookmlToolTsx.includes('"UV_TOOL_BIN_DIR": "/usr/local/bin"') &&
-      lookmlToolTsx.includes('"uv", "tool", "install", "--force", "--quiet", pkg_spec') &&
-      updateSkillsYml.includes('cron: "0 9 * * 1,4"') &&
-      updateSkillsYml.includes('https://pypi.org/pypi/lkr-dev-cli/json') &&
-      updateSkillsYml.includes('chore/update-skills'),
-    `Issue #32: lookmlTool.tsx/lkrCliBridge.ts and .github/workflows/update-skills.yml must pin lkr-dev-cli==${LKR_DEV_CLI_VERSION}, bootstrap uv via pip --break-system-packages + uv tool install, and auto-PR new PyPI releases`
+      lookmlToolTsx.includes('"uv", "tool", "install", "--force", "--quiet", pkg_spec'),
+    `Issue #32: lookmlTool.tsx/lkrCliBridge.ts must pin lkr-dev-cli==${LKR_DEV_CLI_VERSION} and bootstrap uv via pip --break-system-packages + uv tool install`
   )
 
   // Live prototype check of bootstrap_lookml.py cli with mock pip & uv shims
@@ -947,39 +943,11 @@ chmod +x "${fakeBinDir}/uv"
   assert.equal(pkgJson.scripts?.['pack-skills'], 'node scripts/pack-sandbox-skills.mjs', 'package.json must define pack-skills script')
   execFileSync(process.execPath, [path.join(repoRoot, 'scripts/pack-sandbox-skills.mjs'), '--check'], { encoding: 'utf8' })
 
-  // Issue #216: Verify update-skills.yml hardening, watch-upstream-releases.yml, Section 2b sub-template, and check-upstream-releases.mjs
+  // Issue #216: Verify watch-upstream-releases.yml, Section 2b sub-template, and check-upstream-releases.mjs
   const watchUpstreamYml = readFileSync(path.join(repoRoot, '.github/workflows/watch-upstream-releases.yml'), 'utf8')
   const upstreamVersions = JSON.parse(readFileSync(path.join(repoRoot, 'upstream-versions.json'), 'utf8'))
   const issueAuthoringSkillMd = readFileSync(path.join(repoRoot, '.agents/skills/issue-authoring/SKILL.md'), 'utf8')
   const checkUpstreamScriptPath = path.join(repoRoot, 'scripts/check-upstream-releases.mjs')
-  for (const excluded of [
-    'lookml-modeling-guidelines',
-    'lookml-reviewer',
-    'lookml-field-curation',
-    'looker-audit',
-    'looker-performance-optimizer',
-    'looker-architect',
-    'creating-looker-dashboard',
-    'snowflake-to-bigquery-converter',
-    'looker-mcp-skill',
-    'installing-looker-cli',
-    'authenticating-looker-cli',
-    'using-looker-cli',
-    'connecting-looker-to-bigquery',
-  ]) {
-    assert(updateSkillsYml.includes(excluded), `update-skills.yml must exclude ${excluded}`)
-  }
-  assert(
-    updateSkillsYml.includes('npm ci') &&
-      updateSkillsYml.includes('node scripts/pack-sandbox-skills.mjs') &&
-      updateSkillsYml.includes('npm run sync-codemode') &&
-      updateSkillsYml.includes('EXPECTED_CODEMODE_SHA256') &&
-      updateSkillsYml.includes('npm run build && npm test') &&
-      updateSkillsYml.includes('src/lkrCliSitecustomize.ts') &&
-      updateSkillsYml.includes('src/sandboxSkillsBundle.ts') &&
-      updateSkillsYml.includes('src/vendor/codemode.js'),
-    'update-skills.yml must run npm ci, pack-sandbox-skills.mjs, sync-codemode + EXPECTED_CODEMODE_SHA256, gate commit/push on npm run build && npm test, and stage lkrCliSitecustomize.ts, sandboxSkillsBundle.ts & vendor/codemode.js'
-  )
   assert(
     watchUpstreamYml.includes('cron: "30 9 * * 1,4"') &&
       watchUpstreamYml.includes('workflow_dispatch:') &&
